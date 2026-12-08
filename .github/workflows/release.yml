@@ -1,0 +1,76 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - 'v*'
+  workflow_dispatch:
+
+permissions:
+  contents: write
+
+jobs:
+  build:
+    runs-on: windows-latest
+
+    steps:
+      - name: Checkout
+        uses: actions/checkout@v4
+
+      - name: Set up .NET
+        uses: actions/setup-dotnet@v4
+        with:
+          dotnet-version: '8.0.x'
+
+      - name: Restore
+        run: dotnet restore src/SeebSpeaks/SeebSpeaks.csproj
+
+      - name: Publish (self-contained single file, win-x64)
+        run: >
+          dotnet publish src/SeebSpeaks/SeebSpeaks.csproj
+          -c Release
+          -r win-x64
+          --self-contained true
+          -p:PublishSingleFile=true
+          -p:IncludeNativeLibrariesForSelfExtract=true
+          -p:EnableCompressionInSingleFile=true
+          -p:DebugType=none
+          -o publish
+
+      - name: Name the artifact
+        shell: pwsh
+        run: Copy-Item publish/SeebSpeaks.exe "SeebSpeaks-${env:GITHUB_REF_NAME}-win-x64.exe"
+
+      - name: Upload build artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: SeebSpeaks-win-x64
+          path: SeebSpeaks-*-win-x64.exe
+
+      - name: Create / update GitHub Release
+        if: startsWith(github.ref, 'refs/tags/')
+        uses: softprops/action-gh-release@v2
+        with:
+          name: Seeb Speaks ${{ github.ref_name }}
+          files: SeebSpeaks-*-win-x64.exe
+          draft: false
+          prerelease: false
+          body: |
+            ## Seeb Speaks ${{ github.ref_name }}
+
+            Speak and it types — anywhere on Windows (Slack, docs, browsers, any text field).
+
+            ### Download
+            Grab **`SeebSpeaks-${{ github.ref_name }}-win-x64.exe`** below and run it. No installer, no .NET
+            required — it is a single self-contained executable for 64-bit Windows 10 / 11.
+
+            > The build is unsigned, so Windows SmartScreen may warn on first launch.
+            > Click **More info → Run anyway**.
+
+            ### Use
+            1. Launch the app — it sits in your system tray.
+            2. Press **Ctrl + Alt + Space** to start dictation, speak, press it again to stop.
+            3. The recognised text is typed wherever your cursor is.
+
+            Speech is recognised fully offline with the built-in Windows recogniser
+            (no API keys). See the README for accuracy notes and the roadmap.
