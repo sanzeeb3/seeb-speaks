@@ -2,45 +2,53 @@ using System;
 using System.Drawing;
 using System.Drawing.Drawing2D;
 using System.Threading;
+using System.Threading.Tasks;
 using System.Windows.Forms;
 
 namespace SeebSpeaks;
 
 /// <summary>
 /// The whole application. Seeb Speaks lives in the system tray with no main
-/// window: a global hotkey (Ctrl+Alt+Space) toggles dictation on and off, the
-/// built-in Windows recogniser turns speech into text, and that text is typed
-/// into whatever window currently has focus.
+/// window. Hold the push-to-talk key (default Right Ctrl) to record, release to
+/// transcribe with local Whisper, and the recognised text — English or Nepali —
+/// is typed into whatever window has focus.
 /// </summary>
 public sealed class TrayApplicationContext : ApplicationContext
 {
-    private const string HotkeyLabel = "Ctrl + Alt + Space";
+    private enum State { Idle, Recording, Transcribing }
 
+    private readonly Settings _settings;
     private readonly NotifyIcon _tray;
-    private readonly HotKeyManager _hotKeys = new();
-    private readonly SpeechService _speech = new();
-    private readonly ToolStripMenuItem _toggleItem;
     private readonly SynchronizationContext _ui;
-    private readonly Icon _iconIdle;
-    private readonly Icon _iconActive;
+    private readonly KeyboardHook _hook;
+    private readonly AudioRecorder _recorder = new();
+    private readonly WhisperTranscriber _whisper = new();
 
-    private bool _listening;
+    private readonly ToolStripMenuItem _hintItem;
+    private readonly Icon _iconIdle;
+    private readonly Icon _iconRecording;
+    private readonly Icon _iconBusy;
+
+    private SettingsForm? _settingsForm;
+    private bool _busy;
 
     public TrayApplicationContext()
     {
+        _settings = Settings.Load();
         _ui = SynchronizationContext.Current ?? new SynchronizationContext();
 
-        _iconIdle = BuildIcon(Color.FromArgb(0x2D, 0x6C, 0xDF));   // blue  = idle
-        _iconActive = BuildIcon(Color.FromArgb(0xE5, 0x3E, 0x3E)); // red   = listening
+        _iconIdle = BuildIcon(Color.FromArgb(0x2D, 0x6C, 0xDF));      // blue  = idle
+        _iconRecording = BuildIcon(Color.FromArgb(0xE5, 0x3E, 0x3E)); // red   = recording
+        _iconBusy = BuildIcon(Color.FromArgb(0xF5, 0xA6, 0x23));      // amber = transcribing
 
-        _toggleItem = new ToolStripMenuItem("Start Listening", null, (_, _) => Toggle());
+        _hintItem = new ToolStripMenuItem(HintText()) { Enabled = false };
 
         var menu = new ContextMenuStrip();
-        menu.Items.Add(_toggleItem);
+        menu.Items.Add(_hintItem);
         menu.Items.Add(new ToolStripSeparator());
-        menu.Items.Add(new ToolStripMenuItem($"Hotkey: {HotkeyLabel}") { Enabled = false });
-        menu.Items.Add(new ToolStripSeparator());
+        menu.Items.Add(new ToolStripMenuItem("Settings…", null, (_, _) => OpenSettings()));
         menu.Items.Add(new ToolStripMenuItem("About Seeb Speaks", null, (_, _) => ShowAbout()));
+        menu.Items.Add(new ToolStripSeparator());
         menu.Items.Add(new ToolStripMenuItem("Exit", null, (_, _) => ExitApp()));
 
         _tray = new NotifyIcon
@@ -50,82 +58,153 @@ public sealed class TrayApplicationContext : ApplicationContext
             Visible = true,
             ContextMenuStrip = menu,
         };
-        _tray.DoubleClick += (_, _) => Toggle();
+        _tray.DoubleClick += (_, _) => OpenSettings();
 
-        _speech.TextRecognized += (_, text) => TextInjector.TypeText(text);
-        _speech.Error += (_, message) => _ui.Post(_ => Notify("Speech error", message), null);
+        _whisper.Status += (_, message) => _ui.Post(_ => Notify("Seeb Speaks", message), null);
 
-        if (!_hotKeys.Register(HotKeyManager.MOD_CONTROL | HotKeyManager.MOD_ALT, Keys.Space))
-        {
-            Notify("Hotkey unavailable",
-                $"Could not register {HotkeyLabel}. Another app may be using it. "
-                + "You can still start dictation from the tray menu.");
-        }
+        _hook = new KeyboardHook(_settings.HotkeyVk);
+        _hook.PushToTalkDown += OnPushToTalkDown;
+        _hook.PushToTalkUp += OnPushToTalkUp;
+        _hook.Install();
 
-        _hotKeys.HotKeyPressed += (_, _) => Toggle();
-
-        if (!_speech.IsAvailable())
-        {
-            Notify("Speech recogniser missing",
-                "No Windows speech recogniser was found. Add an English speech "
-                + "language in Windows Settings > Time & Language > Speech.");
-        }
+        LaunchManager.Apply(_settings.LaunchAtLogin);
 
         Notify("Seeb Speaks is running",
-            $"Press {HotkeyLabel} to start and stop dictation. Then just speak — it types where your cursor is.");
+            $"Hold {_settings.HotkeyDisplay} and speak — release to type it wherever your cursor is.");
+
+        // Fetch the speech model in the background so the first dictation is instant.
+        _ = EnsureModelReadyAsync();
     }
 
-    private void Toggle()
-    {
-        if (_listening)
-        {
-            StopListening();
-        }
-        else
-        {
-            StartListening();
-        }
-    }
+    private string HintText() => $"Hold  {_settings.HotkeyDisplay}  to speak";
 
-    private void StartListening()
+    private async Task EnsureModelReadyAsync()
     {
-        if (_speech.Start())
+        try
         {
-            _listening = true;
-            UpdateState();
+            await _whisper.EnsureModelAsync(_settings.Model);
+        }
+        catch (Exception ex)
+        {
+            _ui.Post(_ => Notify("Model download failed",
+                ex.Message + "  You can retry from Settings."), null);
         }
     }
 
-    private void StopListening()
+    private void OnPushToTalkDown(object? sender, EventArgs e)
     {
-        _speech.Stop();
-        _listening = false;
-        UpdateState();
+        if (_busy)
+        {
+            return; // still transcribing the previous clip
+        }
+
+        if (!WhisperTranscriber.IsModelReady(_settings.Model))
+        {
+            Notify("Still getting ready",
+                "The speech model is still downloading. Try again in a moment, or check Settings.");
+            return;
+        }
+
+        _recorder.Start();
+        SetState(State.Recording);
     }
 
-    private void UpdateState()
+    private async void OnPushToTalkUp(object? sender, EventArgs e)
+    {
+        if (!_recorder.IsRecording)
+        {
+            return;
+        }
+
+        _busy = true;
+        byte[] wav = await _recorder.StopAsync();
+        SetState(State.Transcribing);
+
+        try
+        {
+            string text = await Task.Run(() =>
+                _whisper.TranscribeAsync(wav, _settings.Language, _settings.Model));
+
+            if (!string.IsNullOrWhiteSpace(text))
+            {
+                TextInjector.TypeText(_settings.AddTrailingSpace ? text + " " : text);
+            }
+        }
+        catch (Exception ex)
+        {
+            Notify("Transcription failed", ex.Message);
+        }
+        finally
+        {
+            _busy = false;
+            SetState(State.Idle);
+        }
+    }
+
+    private void SetState(State state)
     {
         _ui.Post(_ =>
         {
-            _toggleItem.Text = _listening ? "Stop Listening" : "Start Listening";
-            _tray.Icon = _listening ? _iconActive : _iconIdle;
-            _tray.Text = _listening ? "Seeb Speaks — listening" : "Seeb Speaks — idle";
+            switch (state)
+            {
+                case State.Recording:
+                    _tray.Icon = _iconRecording;
+                    _tray.Text = "Seeb Speaks — listening";
+                    break;
+                case State.Transcribing:
+                    _tray.Icon = _iconBusy;
+                    _tray.Text = "Seeb Speaks — transcribing";
+                    break;
+                default:
+                    _tray.Icon = _iconIdle;
+                    _tray.Text = "Seeb Speaks — idle";
+                    break;
+            }
         }, null);
+    }
+
+    private void OpenSettings()
+    {
+        if (_settingsForm is { IsDisposed: false })
+        {
+            _settingsForm.Activate();
+            return;
+        }
+
+        _settingsForm = new SettingsForm(_settings, _hook, _whisper);
+        if (_settingsForm.ShowDialog() == DialogResult.OK)
+        {
+            _settings.Save();
+            _hook.SetTarget(_settings.HotkeyVk);
+            _hintItem.Text = HintText();
+            LaunchManager.Apply(_settings.LaunchAtLogin);
+            _ = EnsureModelReadyAsync();
+            Notify("Settings saved", $"Hold {_settings.HotkeyDisplay} to speak.");
+        }
+
+        _settingsForm.Dispose();
+        _settingsForm = null;
     }
 
     private void Notify(string title, string message)
     {
+        if (!_settings.ShowNotifications)
+        {
+            return;
+        }
+
         _tray.BalloonTipTitle = title;
         _tray.BalloonTipText = message;
         _tray.ShowBalloonTip(4000);
     }
 
-    private static void ShowAbout()
+    private void ShowAbout()
     {
         MessageBox.Show(
-            "Seeb Speaks 1.0.0\n\n"
-            + "Speak and it types — anywhere.\n"
-            + $"Press {HotkeyLabel} to toggle dictation.\n\n"
+            "Seeb Speaks 1.1.0\n\n"
+            + "Speak and it types — anywhere. English and Nepali.\n"
+            + $"Hold {_settings.HotkeyDisplay} to dictate.\n\n"
+            + "Speech is transcribed locally with Whisper. Nothing leaves your PC.\n\n"
             + "https://github.com/sanzeeb3/seeb-speaks",
             "About Seeb Speaks",
             MessageBoxButtons.OK,
@@ -135,16 +214,14 @@ public sealed class TrayApplicationContext : ApplicationContext
     private void ExitApp()
     {
         _tray.Visible = false;
-        _speech.Dispose();
-        _hotKeys.Dispose();
+        _hook.Dispose();
+        _recorder.Dispose();
+        _whisper.Dispose();
         _tray.Dispose();
         ExitThread();
     }
 
-    /// <summary>
-    /// Draws the tray icon at runtime (a small microphone on a coloured disc)
-    /// so the project ships no binary image assets.
-    /// </summary>
+    /// <summary>Draws the tray icon at runtime so no binary image assets ship.</summary>
     private static Icon BuildIcon(Color disc)
     {
         using var bmp = new Bitmap(32, 32);
@@ -159,11 +236,8 @@ public sealed class TrayApplicationContext : ApplicationContext
             using var white = new SolidBrush(Color.White);
             using var pen = new Pen(Color.White, 2f);
 
-            // Microphone capsule.
             g.FillEllipse(white, 13, 7, 6, 7);
             g.FillRectangle(white, 13, 10, 6, 5);
-
-            // Cradle and stand.
             g.DrawArc(pen, 10f, 9f, 12f, 12f, 25f, 130f);
             g.DrawLine(pen, 16f, 21f, 16f, 24f);
             g.DrawLine(pen, 13f, 24f, 19f, 24f);

@@ -59,18 +59,20 @@ jobs:
             ## Seeb Speaks ${{ github.ref_name }}
 
             Speak and it types — anywhere on Windows (Slack, docs, browsers, any text field).
+            **English and Nepali**, transcribed locally with Whisper — no API key, nothing leaves your PC.
 
             ### Download
             Grab **`SeebSpeaks-${{ github.ref_name }}-win-x64.exe`** below and run it. No installer, no .NET
-            required — it is a single self-contained executable for 64-bit Windows 10 / 11.
+            required — a single self-contained executable for 64-bit Windows 10 / 11.
 
             > The build is unsigned, so Windows SmartScreen may warn on first launch.
             > Click **More info → Run anyway**.
 
             ### Use
-            1. Launch the app — it sits in your system tray.
-            2. Press **Ctrl + Alt + Space** to start dictation, speak, press it again to stop.
-            3. The recognised text is typed wherever your cursor is.
+            1. Launch the app — it sits in your system tray. On first run it downloads the
+               Whisper speech model once (~466 MB for the default Small model).
+            2. **Hold `Right Ctrl`** and speak; **release** to transcribe and type.
+            3. The text is typed wherever your cursor is.
 
-            Speech is recognised fully offline with the built-in Windows recogniser
-            (no API keys). See the README for accuracy notes and the roadmap.
+            Push-to-talk key, language (Nepali / English / auto), model size, start-at-login and
+            more are configurable in **Settings** (right-click the tray icon). See the README.
